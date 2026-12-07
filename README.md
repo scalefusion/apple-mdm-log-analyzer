@@ -128,7 +128,18 @@ Semantic versioning applies to the **MCP tool names and their arguments**.
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | How to work on it, and the invariants that are not negotiable |
 | [MAINTAINING.md](./MAINTAINING.md) | Releases, CI, deploy tokens (maintainers) |
 | [CHANGELOG.md](./CHANGELOG.md) | What changed, and which changes were breaking |
+| [SECURITY.md](./SECURITY.md) | How to report a security vulnerability |
 | [spec](./mdm-log-analyzer-mcp-spec.md) | The design the code cites by section number |
+
+## Reporting a security issue
+
+Please **do not** open a public issue for a vulnerability. Report it privately
+through GitHub: open the repository's **Security and quality** tab, go to
+**Advisories**, and click **Report a vulnerability**. Only the maintainers can
+see the report, and it stays private until a fix is released. Researchers who
+report a valid issue are credited in the release notes and the advisory. Full
+details, including scope and supported versions, are in
+[SECURITY.md](./SECURITY.md).
 
 ## Prerequisite on managed devices
 
