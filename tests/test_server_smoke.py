@@ -207,6 +207,75 @@ def test_server_reports_bad_input_as_structured_error():
     assert "not_a_real_category" in payload["error"], payload
 
 
+def test_open_archive_refuses_a_bundle_that_links_outside_itself():
+    # The researcher-reported exposure was at this layer: open_archive returned
+    # os.txt verbatim as `os_build`, so a bundle whose os.txt was a link to some
+    # other file handed that file to the MCP client. It must come back as an
+    # ordinary {"error": ...} that carries none of the file's content.
+    if not _mcp_installed():
+        print("SKIP test_open_archive_refuses_a_bundle_that_links_outside_itself (mcp not installed)")
+        return
+
+    import shutil
+
+    secret = "OUTSIDE_SECRET_MARKER 7f3a"
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text(secret + "\n")
+
+        os_txt = "ProductName: macOS\nProductVersion: 15.2\nBuildVersion: 24C101\n"
+        good = base / "good"
+        good.mkdir()
+        (good / "os.txt").write_text(os_txt)
+        shutil.copyfile(FIXTURE, good / "mdmclient.ndjson")
+
+        evil = base / "evil"
+        evil.mkdir()
+        (evil / "os.txt").symlink_to(outside / "secret.txt")
+        shutil.copyfile(FIXTURE, evil / "mdmclient.ndjson")
+
+        init = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "smoke-test", "version": "0"},
+            },
+        }
+
+        def call(call_id: int, path: Path) -> dict:
+            return {
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "method": "tools/call",
+                "params": {"name": "open_archive", "arguments": {"path": str(path)}},
+            }
+
+        responses = _rpc(
+            init,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            call(2, good),
+            call(3, evil),
+        )
+
+    # Control: a clean bundle still opens and reports its OS build.
+    ok = _tool_payload(responses[2]["result"])
+    assert "error" not in ok, ok
+    assert "24C101" in ok["os_build"], ok
+
+    # The hostile one is refused, and nothing from the linked file is in ANY
+    # part of the response (not the payload, not the error text).
+    refused = _tool_payload(responses[3]["result"])
+    assert "error" in refused, refused
+    assert "outside the bundle" in refused["error"], refused
+    assert "archive_id" not in refused, refused
+    assert secret not in json.dumps(responses[3]), "linked file content reached the client"
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

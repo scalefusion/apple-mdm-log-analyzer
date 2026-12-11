@@ -5,6 +5,43 @@ semantic versioning applies to the MCP tool names and their arguments. Fields ma
 be *added* to returned objects in a minor release. A change to what an **existing
 field means** is breaking, and is listed here under a major version.
 
+## 1.1.1
+
+**Security — upgrade from 1.0.0 or 1.1.0.** Opening a bundle *directory* (the
+extracted form of a `collect-mdm-logs.sh` bundle) followed symbolic links that
+pointed outside it. A directory whose `os.txt`, `install.log` or `*.ndjson`
+members were links to other files made the analyzer read those files, and
+`open_archive` returned `os.txt` verbatim as `os_build`, unredacted. The `.tar.gz`
+and `.zip` paths were not affected: they already refused links that escape the
+extraction root. Present since 1.0.0. Severity: Medium (CVSS 3.1 5.0,
+`AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:N/A:N`; local file read, no code execution).
+Advisory: [GHSA-77w3-w79p-wp7w](https://github.com/scalefusion/apple-mdm-log-analyzer/security/advisories/GHSA-77w3-w79p-wp7w).
+
+Reported privately by **byfor** ([@byfor8](https://github.com/byfor8)) through
+coordinated disclosure. Thank you.
+
+**What changed**
+
+- A bundle directory is now held to the same rule as an archive. Every member
+  must resolve to a regular file inside the bundle, checked when the bundle is
+  opened and again on every read, so a member swapped for a link after the bundle
+  was accepted is also refused. A named pipe can no longer hang the server.
+- A member that resolves outside the bundle, or is not a regular file (including
+  a dangling link), now fails the whole bundle with a `ValueError`, which
+  `open_archive` returns as `{"error": ...}`. The message names the member and
+  never includes the linked file's content.
+- Links that stay **inside** the bundle, and a bundle folder reached through a
+  symlinked parent, still open as before.
+
+No tool name, argument or field meaning changed.
+
+**Also fixed**
+
+- The README Quickstart ran `pip install mdm-log-analyzer`, but the package is not
+  published on PyPI, so the command failed — and a name nobody has registered is a
+  name anyone can. It now installs the tagged release from GitHub, as SETUP.md
+  already documented.
+
 ## 1.1.0
 
 **Security — upgrade from 1.0.0.** An external review found that the scrubber

@@ -14,12 +14,14 @@ The engine never cares which one it is talking to.
 from __future__ import annotations
 
 import atexit
+import errno
 import gzip
 import json
 import re
 import shutil
 import os
 import platform
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -146,17 +148,13 @@ _RE_PRODUCT_VER = re.compile(r"ProductVersion:\s*(\d+)")
 _RE_PRODUCT_VER_FULL = re.compile(r"ProductVersion:\s*([0-9][0-9.]*)")
 
 
-def _read_os_major(os_txt: Path) -> int | None:
-    if not os_txt.exists():
-        return None
-    m = _RE_PRODUCT_VER.search(os_txt.read_text(errors="replace"))
+def _os_major_from_text(text: str | None) -> int | None:
+    m = _RE_PRODUCT_VER.search(text) if text else None
     return int(m.group(1)) if m else None
 
 
-def _read_os_version(os_txt: Path) -> str | None:
-    if not os_txt.exists():
-        return None
-    m = _RE_PRODUCT_VER_FULL.search(os_txt.read_text(errors="replace"))
+def _os_version_from_text(text: str | None) -> str | None:
+    m = _RE_PRODUCT_VER_FULL.search(text) if text else None
     return m.group(1) if m else None
 
 
@@ -464,10 +462,21 @@ class BundleLogSource(LogSource):
 
     def __init__(self, bundle_dir: str | Path, os_major: int | None = None):
         self.bundle_dir = Path(bundle_dir)
-        detected = _read_os_major(self.bundle_dir / "os.txt")
-        self.os_major = os_major or detected or _DEFAULT_ARCHIVE_OS
-        self.os_version = _read_os_version(self.bundle_dir / "os.txt")
+        # Containment is judged against the bundle's REAL path, so a bundle
+        # reached through a symlinked parent (~/logs -> /Volumes/share/...) still
+        # opens, while a member that points outside it does not.
+        self._root = self.bundle_dir.resolve()
         self._install_log = self.bundle_dir / "install.log"
+        self._os_txt = self.bundle_dir / "os.txt"
+        # Refuse the whole bundle up front, before anything is read, so a hostile
+        # directory fails closed the way a hostile tarball does.
+        for member in self._member_paths():
+            self._checked_member(member)
+        os_text = self._read_member(self._os_txt) if self._has(self._os_txt) else None
+        self.os_major = (
+            os_major or _os_major_from_text(os_text) or _DEFAULT_ARCHIVE_OS
+        )
+        self.os_version = _os_version_from_text(os_text)
         # Windowed text memo, keyed by `last`. Reading and window-filtering the
         # bundle costs a json.loads per line, and one request fetches the same
         # bundle once per predicate category (7+ times for an incident bundle):
@@ -476,12 +485,86 @@ class BundleLogSource(LogSource):
         # it is not a cache of the corpus across requests (spec §4.4).
         self._windowed: dict[str, str] = {}
 
+    # --- contained member access -------------------------------------------
+    #
+    # A bundle directory arrives from someone else's machine, exactly like a
+    # tarball, but a directory was opened as-is: os.txt, install.log and the
+    # *.ndjson files were read with calls that follow symlinks, so a member that
+    # pointed outside the bundle made the analyzer read that file and hand it
+    # back (os.txt is returned verbatim as `os_build`). The tarball path refuses
+    # such links; these helpers apply the same rule to a directory.
+    #
+    # The check runs at open time AND on every read: the source object lives for
+    # the whole MCP session, so a member can be swapped for a link after the
+    # bundle was accepted.
+
+    @staticmethod
+    def _has(path: Path) -> bool:
+        """True if the name exists, counting a dangling link (which must be
+        refused, not silently treated as absent)."""
+        return path.is_symlink() or path.exists()
+
+    def _member_paths(self) -> list[Path]:
+        members = [self._os_txt, self._install_log]
+        members += sorted(self.bundle_dir.glob("*.ndjson"))
+        return [m for m in members if self._has(m)]
+
+    def _checked_member(self, path: Path) -> Path:
+        """The member's real path, once it is a regular file inside the bundle.
+
+        Links that stay inside the bundle are fine (the tarball guard accepts
+        them too); only a member that resolves outside it, or is not a regular
+        file (a FIFO would hang a plain open forever), is refused.
+        """
+        real = path.resolve()
+        if real == self._root or not _within(self._root, real):
+            raise ValueError(
+                f"bundle member {path.name!r} resolves outside the bundle "
+                "directory; refusing to read it"
+            )
+        if not real.is_file():
+            raise ValueError(
+                f"bundle member {path.name!r} is not a regular file "
+                "(dangling link, directory or special file); refusing to read it"
+            )
+        return real
+
+    def _open_member(self, path: Path):
+        real = self._checked_member(path)
+        # O_NOFOLLOW: the real path was just resolved, so if it is a link by the
+        # time it is opened it was swapped in between; O_NONBLOCK: never wait on
+        # a FIFO that slipped in. The fstat then checks what was actually opened.
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(real, flags)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise ValueError(
+                    f"bundle member {path.name!r} changed while being read; "
+                    "refusing to read it"
+                ) from e
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(
+                    f"bundle member {path.name!r} is not a regular file; "
+                    "refusing to read it"
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "r", errors="replace")
+
+    def _read_member(self, path: Path) -> str:
+        with self._open_member(path) as fh:
+            return fh.read()
+
     def _windowed_text(self, last: str) -> str:
         if last not in self._windowed:
             parts = []
             for p in sorted(self.bundle_dir.glob("*.ndjson")):
                 try:
-                    parts.append(p.read_text(errors="replace"))
+                    parts.append(self._read_member(p))
                 except OSError:
                     continue
             self._windowed[last] = _filter_ndjson_window("\n".join(parts), last)
@@ -497,12 +580,12 @@ class BundleLogSource(LogSource):
         # `last` is NOT informational: collect-mdm-logs.sh copies install.log
         # wholesale, so the file spans days regardless of the capture window.
         # Anchor on the newest line, as fetch() does for the ndjson.
-        if not self._install_log.exists():
+        if not self._has(self._install_log):
             raise NotImplementedError(
                 f"bundle {self.bundle_dir.name} has no install.log"
             )
         return _filter_install_window_anchored(
-            self._install_log.read_text(errors="replace"), last
+            self._read_member(self._install_log), last
         )
 
     def capture_inventory(self) -> Optional[dict]:
@@ -517,7 +600,7 @@ class BundleLogSource(LogSource):
         for path in sorted(self.bundle_dir.glob("*.ndjson")):
             records = 0
             try:
-                with path.open("r", errors="replace") as fh:
+                with self._open_member(path) as fh:
                     for line in fh:
                         line = line.strip().rstrip(",")
                         if not line or line in ("[", "]"):
@@ -532,15 +615,16 @@ class BundleLogSource(LogSource):
             except OSError:
                 continue
             files[path.name] = records
-        return {"files": files, "install_log": self._install_log.exists()}
+        return {"files": files, "install_log": self._has(self._install_log)}
 
     def probe(self) -> dict:
-        os_txt = self.bundle_dir / "os.txt"
-        os_build = os_txt.read_text(errors="replace").strip() if os_txt.exists() else None
+        os_build = (
+            self._read_member(self._os_txt).strip() if self._has(self._os_txt) else None
+        )
         # time_span from the union of ndjson timestamps.
         times = []
         for p in self.bundle_dir.glob("*.ndjson"):
-            for line in p.read_text(errors="replace").splitlines():
+            for line in self._read_member(p).splitlines():
                 line = line.strip().rstrip(",")
                 if not line or line in ("[", "]"):
                     continue
