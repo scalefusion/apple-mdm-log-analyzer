@@ -58,8 +58,11 @@ the privacy posture for anything sensitive.**
 ## Quickstart
 
 ```bash
-python3 -m venv ~/mdm-analyzer && ~/mdm-analyzer/bin/pip install mdm-log-analyzer
+python3 -m venv ~/mdm-analyzer && ~/mdm-analyzer/bin/pip install "git+https://github.com/scalefusion/apple-mdm-log-analyzer.git@v1.1.1"
 ```
+
+The package is not published on PyPI, so install the tagged release straight
+from GitHub (needs `git`). [SETUP.md](./SETUP.md) covers the other ways to install.
 
 Collect a bundle on the Mac with the problem, then ask your MCP client about it:
 

@@ -3038,6 +3038,151 @@ def test_a_json_source_must_look_like_a_log_export():
         assert engine.query_events(src, "mdm_command", last="1d")["count"] == 1
 
 
+# --- security: a bundle DIRECTORY must not read files outside itself ---------
+#
+# The tar and zip paths refuse links that escape the extraction root, but a
+# directory used to be opened as-is: os.txt / install.log / *.ndjson were read
+# with calls that follow symlinks, so a bundle whose member names pointed at
+# other files made the analyzer read those files and return them (os.txt came
+# back verbatim as `os_build`, unredacted).
+
+_SECRET = "OUTSIDE_SECRET_MARKER 7f3a"
+_OS_TXT = "ProductName: macOS\nProductVersion: 15.2\nBuildVersion: 24C101\n"
+
+
+def _make_bundle_dir(base: Path) -> tuple[Path, Path]:
+    """A valid bundle dir plus a sibling `outside` dir holding a secret file."""
+    import shutil
+
+    bundle = base / "bundle"
+    outside = base / "outside"
+    bundle.mkdir()
+    outside.mkdir()
+    (bundle / "os.txt").write_text(_OS_TXT)
+    shutil.copyfile(FIXTURE, bundle / "mdmclient.ndjson")
+    (outside / "secret.txt").write_text(_SECRET + "\n")
+    return bundle, outside
+
+
+def _expect_rejected(path: Path) -> None:
+    try:
+        sources.open_archive_source(path)
+    except ValueError as e:
+        assert _SECRET not in str(e), "the error must not echo the file's content"
+        return
+    assert False, f"expected ValueError opening {path}"
+
+
+def test_bundle_dir_rejects_os_txt_symlink_outside_relative():
+    import os
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        (bundle / "os.txt").unlink()
+        (bundle / "os.txt").symlink_to(os.path.relpath(outside / "secret.txt", bundle))
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_os_txt_symlink_outside_absolute():
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        (bundle / "os.txt").unlink()
+        (bundle / "os.txt").symlink_to(outside / "secret.txt")
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_install_log_symlink_outside():
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        (bundle / "install.log").symlink_to(outside / "secret.txt")
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_ndjson_symlink_outside():
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        (outside / "extra.ndjson").write_text(
+            '{"timestamp": "2026-06-19 14:03:10.100000-0700", "process": "apsd", '
+            f'"eventMessage": "{_SECRET}", "traceID": "t-outside"}}\n'
+        )
+        (bundle / "extra.ndjson").symlink_to(outside / "extra.ndjson")
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_dangling_member_symlink():
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        (bundle / "install.log").symlink_to(outside / "does-not-exist.log")
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_non_regular_member_without_hanging():
+    import os
+
+    if not hasattr(os, "mkfifo"):  # pragma: no cover - not on Windows
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, _ = _make_bundle_dir(Path(tmp))
+        # A FIFO would block a plain open() forever, hanging the MCP server.
+        os.mkfifo(bundle / "install.log")
+        _expect_rejected(bundle)
+
+
+def test_bundle_dir_rejects_member_swapped_for_symlink_after_open():
+    # The check at open time is not enough: the source object is kept for the
+    # whole MCP session, so a member can be replaced afterwards.
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        src = sources.open_archive_source(bundle)
+        (bundle / "os.txt").unlink()
+        (bundle / "os.txt").symlink_to(outside / "secret.txt")
+        try:
+            src.probe()
+            assert False, "expected ValueError after os.txt became an escaping link"
+        except ValueError as e:
+            assert _SECRET not in str(e)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, outside = _make_bundle_dir(Path(tmp))
+        src = sources.open_archive_source(bundle)
+        (bundle / "mdmclient.ndjson").unlink()
+        (bundle / "mdmclient.ndjson").symlink_to(outside / "secret.txt")
+        try:
+            src.fetch("", "all", "info")
+            assert False, "expected ValueError after an ndjson became an escaping link"
+        except ValueError:
+            pass
+
+
+def test_bundle_dir_allows_symlink_that_stays_inside_the_bundle():
+    # The tarball guard accepts links that resolve inside the root, so the
+    # directory guard must too — only ESCAPING links are refused.
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, _ = _make_bundle_dir(Path(tmp))
+        (bundle / "os.txt").rename(bundle / "sw_vers.txt")
+        (bundle / "os.txt").symlink_to("sw_vers.txt")
+        src = sources.open_archive_source(bundle)
+        assert src.os_major == 15
+        assert "24C101" in src.probe()["os_build"]
+        # Same events as the capture read directly: the link changed nothing.
+        expected = engine.query_events(make_source(), "mdm_command", last="all")["count"]
+        assert expected > 0
+        assert engine.query_events(src, "mdm_command", last="all")["count"] == expected
+
+
+def test_bundle_dir_still_opens_a_plain_bundle_and_a_symlinked_bundle_root():
+    # The bundle directory itself may be reached through a symlink (a user's
+    # ~/logs -> /Volumes/share/...). Containment is judged against its real path.
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle, _ = _make_bundle_dir(Path(tmp))
+        src = sources.open_archive_source(bundle)
+        assert "24C101" in src.probe()["os_build"]
+        link = Path(tmp) / "link-to-bundle"
+        link.symlink_to(bundle)
+        src2 = sources.open_archive_source(link)
+        assert "24C101" in src2.probe()["os_build"]
+
+
 if __name__ == "__main__":
     import traceback
 
